@@ -16,8 +16,8 @@
             "type": "Content",
             "template": "HP: {}/{} MP: {}/{}",
             "vars": [
-                { "scope": "character", "memstart": "0x02", "length": 1, "type": "int_bigendian" },
-                { "scope": "character", "memstart": "0x48", "length": 1, "type": "int_bigendian" },
+                { "scope": "character", "memstart": "0x02", "length": 2, "type": "int_bigendian" },
+                { "scope": "character", "memstart": "0x48", "length": 2, "type": "int_bigendian" },
                 { "scope": "character", "memstart": "0x04", "length": 1, "type": "int_bigendian" },
                 { "scope": "character", "memstart": "0x12", "length": 1, "type": "int_bigendian" }
             ]

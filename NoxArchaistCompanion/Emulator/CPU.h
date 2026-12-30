@@ -3,11 +3,12 @@
 #include "Common.h"
 
 // Game-specific 6502 program counters and memory addresses for Nox Archaist.
-// The frontend populates this once at startup; the emulator's CPU::Fetch()
-// trap-points consult it to drive Gamelink/log output.
+// The frontend selects a profile when it mounts the game disk.
 struct noxcpuconstants
 {
 	UINT MEM_PARTY;             // memory area where party data starts
+	UINT MEM_PARTY_SIZE;
+	UINT MEM_COMBAT_TARGET;
 	UINT MEM_FOOD;
 	UINT MEM_GOLD;
 	UINT MEM_PICKS;
@@ -15,6 +16,8 @@ struct noxcpuconstants
 	UINT MEM_READIED_SPELLS;     // spell hotkeys 0 through 9
 	UINT MEM_XPOS;              // avatar tile X position (main RAM)
 	UINT MEM_YPOS;              // avatar tile Y position (main RAM)
+	UINT PC_WORLD_DAMAGE;
+	UINT PC_COMBAT_IMMUNITY;
 	UINT PC_PRINTSTR;           // PRINT.STR routine entry (overridden before screen output, especially in combat)
 	UINT PC_CARRIAGE_RETURN1;   // CARRIAGE.RETURN that breaks lines down to 16 chars (battle only)
 	UINT PC_CARRIAGE_RETURN2;   // CARRIAGE.RETURN that finishes a line
@@ -27,6 +30,7 @@ struct noxcpuconstants
 };
 extern noxcpuconstants cpuconstants;
 extern bool g_noxPreloadMenu;
+extern bool g_noxInvulnerable;
 
 // Optional frontend callback for the Nox Archaist combat-log trap. The
 // emulator calls this from CPU::Fetch() with each character the game's

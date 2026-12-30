@@ -3,6 +3,7 @@
 #include "NoxHacks.h"
 
 #include "ImGuiHelpers.h"
+#include "RamSnapshot.h"
 
 #include "Emulator/CardManager.h"
 #include "Emulator/CPU.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string_view>
@@ -44,6 +46,7 @@ bool LoadNoxConstants(const std::filesystem::path& assetsDir,
     std::memset(&cpuconstants, 0, sizeof(cpuconstants));
     s_saveRespecLayout = {};
     g_noxPreloadMenu = false;
+    g_noxInvulnerable = false;
     if (version.empty()) return false;
 
     std::ifstream f(assetsDir / "Versions.json");
@@ -63,6 +66,8 @@ bool LoadNoxConstants(const std::filesystem::path& assetsDir,
     };
 
     cpuconstants.MEM_PARTY            = u("MEM_PARTY");
+    cpuconstants.MEM_PARTY_SIZE       = u("MEM_PARTY_SIZE");
+    cpuconstants.MEM_COMBAT_TARGET    = u("MEM_COMBAT_TARGET");
     cpuconstants.MEM_FOOD             = u("MEM_FOOD");
     cpuconstants.MEM_GOLD             = u("MEM_GOLD");
     cpuconstants.MEM_TORCHES          = u("MEM_TORCHES");
@@ -70,6 +75,8 @@ bool LoadNoxConstants(const std::filesystem::path& assetsDir,
     cpuconstants.MEM_READIED_SPELLS   = u("MEM_READIED_SPELLS");
     cpuconstants.MEM_XPOS             = u("MEM_XPOS");
     cpuconstants.MEM_YPOS             = u("MEM_YPOS");
+    cpuconstants.PC_WORLD_DAMAGE      = u("PC_WORLD_DAMAGE");
+    cpuconstants.PC_COMBAT_IMMUNITY   = u("PC_COMBAT_IMMUNITY");
     cpuconstants.PC_PRINTSTR          = u("PC_PRINTSTR");
     cpuconstants.PC_CARRIAGE_RETURN1  = u("PC_CARRIAGE_RETURN1");
     cpuconstants.PC_CARRIAGE_RETURN2  = u("PC_CARRIAGE_RETURN2");
@@ -352,40 +359,11 @@ void ConversationLogPanel::Render()
 namespace
 {
 
-// memmain is 64 KiB; cpuconstants.MEM_* may point into either main or aux
-// (offsets >= 0x10000 mean the aux half). Returns nullptr if address is
-// out of range or the bank isn't allocated yet.
+// The working cache can shadow a different bank on each page.
 uint8_t* MemPtr(uint32_t addr)
 {
-    if (addr < 0x10000u)
-    {
-        uint8_t* p = reinterpret_cast<uint8_t*>(MemGetMainPtr(0));
-        return p ? p + addr : nullptr;
-    }
-    if (addr < 0x20000u)
-    {
-        uint8_t* p = reinterpret_cast<uint8_t*>(MemGetAuxPtr(0));
-        return p ? p + (addr - 0x10000u) : nullptr;
-    }
-    return nullptr;
-}
-
-// 16-bit little-endian read. Nox stores food and gold as two bytes
-// (low, high) at the MEM_FOOD / MEM_GOLD addresses.
-int Read16(uint32_t addr)
-{
-    uint8_t* lo = MemPtr(addr);
-    uint8_t* hi = MemPtr(addr + 1);
-    if (!lo || !hi) return 0;
-    return *lo | (*hi << 8);
-}
-void Write16(uint32_t addr, int value)
-{
-    uint8_t* lo = MemPtr(addr);
-    uint8_t* hi = MemPtr(addr + 1);
-    if (!lo || !hi) return;
-    *lo = (uint8_t)(value & 0xFF);
-    *hi = (uint8_t)((value >> 8) & 0xFF);
+    if (!mem || addr >= 0x20000u) return nullptr;
+    return addr < 0x10000u ? MemGetMainPtr((WORD)addr) : MemGetAuxPtr((WORD)addr);
 }
 
 int Read8(uint32_t addr)
@@ -393,10 +371,25 @@ int Read8(uint32_t addr)
     uint8_t* p = MemPtr(addr);
     return p ? *p : 0;
 }
+
 void Write8(uint32_t addr, int value)
 {
     uint8_t* p = MemPtr(addr);
-    if (p) *p = (uint8_t)(value & 0xFF);
+    if (!p) return;
+    *p = (uint8_t)value;
+    if (p == mem + (WORD)addr)
+        memdirty[(WORD)addr >> 8] |= 1;
+}
+
+int Read16(uint32_t addr)
+{
+    return Read8(addr) | (Read8(addr + 1) << 8);
+}
+
+void Write16(uint32_t addr, int value)
+{
+    Write8(addr, value);
+    Write8(addr + 1, value >> 8);
 }
 
 void DragU16(const char* label, uint32_t addr, int max)
@@ -424,6 +417,51 @@ constexpr size_t kEquipmentSlots = 8;
 constexpr size_t kEquipmentSummaryBytes = kPartyMembers * kEquipmentSlots * 2;
 constexpr size_t kInventoryDefinitionBytes = 256 * 0x20;
 constexpr int kMinimumAttribute = 8;
+
+void ReviveInCombat(int member)
+{
+    const int offset = member * 4;
+    const int actor = 0xBD00 + offset;
+    const int x = Read8(actor);
+    const int y = Read8(actor + 1);
+    if (x >= 17 || y >= 11) return;
+
+    // A fallen member's square can have a new occupant. Find the closest
+    // free square with matching terrain instead of displacing another actor.
+    const int terrain = Read8(0x0800 + y * 17 + x);
+    int cell = -1;
+    int closest = 17 + 11;
+    for (int i = 0; i < 17 * 11; ++i)
+    {
+        if (Read8(0x0A31 + i) != 0xFF || Read8(0x0800 + i) != terrain) continue;
+        const int distance = std::abs(i % 17 - x) + std::abs(i / 17 - y);
+        if (distance < closest)
+        {
+            closest = distance;
+            cell = i;
+        }
+    }
+    if (cell < 0) return;
+    Write8(actor, cell % 17);
+    Write8(actor + 1, cell / 17);
+    Write8(actor + 3, 0);
+    Write8(0x0A31 + cell, offset);
+    Write8(0x0AEC + cell, 3);
+}
+
+void HealAll(int partySize)
+{
+    for (int member = 0; member < partySize; ++member)
+    {
+        const uint32_t base = cpuconstants.MEM_PARTY + member * kPartyRecordBytes;
+        if (!Read8(base + 0x4B)) continue;
+        Write16(base + 0x02, Read16(base + 0x48));
+        if (Read8(base) == 0xFF) Write8(base, 0);
+        if (Read8(0x267D) == 0xFF && Read8(0xBD03 + 4 * member) == 0xFF)
+            ReviveInCombat(member);
+    }
+    TakeRamSnapshot();
+}
 
 struct ProdosFile
 {
@@ -1255,7 +1293,14 @@ void HackPanel::Render()
 {
     if (!m_open) return;
 
-    ImGui::SetNextWindowSize(ImVec2(360, 460), ImGuiCond_FirstUseEver);
+    constexpr float fieldWidth = 120;
+    const auto& style = ImGui::GetStyle();
+    const float controlsWidth = ui::CheckableWidth("Invulnerability");
+    const float width = ui::LabeledItemWidth(fieldWidth, "Torches") +
+        controlsWidth + 3 * style.ItemSpacing.x + 2 * style.WindowPadding.x + style.ScrollbarSize;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(width, 0), ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::SetNextWindowSize(ImVec2(width, 19 * ImGui::GetFrameHeightWithSpacing()),
+                             ImGuiCond_FirstUseEver);
     const bool windowVisible =
         ImGui::Begin("Nox hack", &m_open, ImGuiWindowFlags_NoCollapse);
     if (!windowVisible)
@@ -1273,22 +1318,31 @@ void HackPanel::Render()
         return;
     }
 
-    ImGui::Checkbox("Hex", &m_hex);
-    const char* fmt = m_hex ? "%X" : "%d";
-    ImGui::PushItemWidth(120);
+    ImGui::PushItemWidth(fieldWidth);
 
-    // Inventory
+    ImGui::SeparatorText("Party");
+    ImGui::BeginGroup();
     DragU16("Food",    cpuconstants.MEM_FOOD,    9999);
     DragU16("Gold",    cpuconstants.MEM_GOLD,    65535);
     DragU8 ("Torches", cpuconstants.MEM_TORCHES);
     DragU8 ("Picks",   cpuconstants.MEM_PICKS);
+    ImGui::EndGroup();
+
+    if (ui::SameLineIfFits(controlsWidth))
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - controlsWidth);
+    ImGui::BeginGroup();
+    const int partySize = Read8(cpuconstants.MEM_PARTY_SIZE);
+    ImGui::BeginDisabled(g_noxPreloadMenu || !HasParty() || partySize < 1 || partySize > kPartyMembers);
+    if (ImGui::Button("Heal All", ImVec2(controlsWidth, 0))) HealAll(partySize);
+    ImGui::EndDisabled();
+    ImGui::Checkbox("Invulnerability", &g_noxInvulnerable);
+    ImGui::EndGroup();
 
     // Per-character editor. Party block is six 0x80-byte slots starting at
     // MEM_PARTY; per-member field offsets match the Windows hack dialog.
     if (cpuconstants.MEM_PARTY)
     {
-        ImGui::Separator();
-        ImGui::TextUnformatted("Character");
+        ImGui::SeparatorText("Character");
 
         // Pull names (high-ASCII, NUL-terminated) at offset 0x4b of each slot.
         // Six fixed slots — show "(empty)" for any with a zero first byte.
@@ -1319,17 +1373,16 @@ void HackPanel::Render()
         DragU8 ("Lockpick", cb + 0x25);
     }
 
-    ImGui::Separator();
-    ImGui::TextUnformatted("Peek / poke");
+    ImGui::SeparatorText("Peek / Poke");
     ImGui::DragInt("Address (hex)", &m_pokeAddr, 1.0f, 0, 0x1FFFF, "%X");
     int cur = Read8((uint32_t)m_pokeAddr);
-    ImGui::DragInt("Value", &cur, 1.0f, 0, 255, fmt);
-    if (cur != Read8((uint32_t)m_pokeAddr))
+    if (ImGui::DragInt("Value", &cur, 1.0f, 0, 255, m_hex ? "%X" : "%d"))
         Write8((uint32_t)m_pokeAddr, cur);
+    ui::SameLineIfFits(ui::CheckableWidth("Hex"));
+    ImGui::Checkbox("Hex", &m_hex);
 
     ImGui::PopItemWidth();
     ImGui::End();
-    (void)fmt;
 }
 
 } // namespace nac

@@ -117,6 +117,7 @@ NoxSampleCallbackFn g_noxSampleCallback = nullptr;
 NoxKbdReadCallbackFn g_noxKbdReadCallback = nullptr;
 bool                g_noxLogIncludeCombat = false;
 bool                g_noxPreloadMenu = false;
+bool                g_noxInvulnerable = false;
 static bool         g_noxInPrintRight = false;
 
 regsrec regs;
@@ -299,11 +300,8 @@ static void DebugHddEntrypoint(const USHORT PC)
 }
 #endif
 
-// Nox Archaist conversation-log trap: fires from each Fetch when a
-// frontend has installed g_noxLogCallback and populated cpuconstants.
-// Watches the PC for Nox's PRINTSTR / COUT / CARRIAGE_RETURN entry
-// points and ferries printed characters out to the frontend. Tiny
-// enough to inline; bails fast when the callback isn't installed.
+// Run before reading the opcode so a trap can redirect execution without
+// patching the game's banked code.
 //
 // "Are we in combat" is decided by the map-type byte at main $267D
 // ($FF = combat). PC_INITIATE_COMBAT / PC_END_COMBAT are unreliable —
@@ -311,10 +309,32 @@ static void DebugHddEntrypoint(const USHORT PC)
 // doesn't always pair, leaving any boolean we'd toggle on those PCs
 // stuck. The map-type byte is what Nox itself reads to know which
 // renderer is active and is what the rest of NAC trusts.
-static __forceinline void NoxFetchTrap(USHORT PC)
+static __forceinline void NoxFetchTrap()
 {
 	if (cpuconstants.PC_PRINTSTR == 0)
 		return;
+
+	const USHORT PC = regs.pc;
+	if (g_noxInvulnerable)
+	{
+		// Skip the 16-bit subtraction and death flag, keeping the normal
+		// record writeback and party refresh. Check the mapped code first.
+		if (PC == cpuconstants.PC_WORLD_DAMAGE &&
+			ReadWordFromMemory(PC) == 0xED38 && ReadWordFromMemory(PC + 2) == 0x35FD &&
+			ReadWordFromMemory(PC + 36) == 0x098A)
+			regs.pc += 36;
+
+		// Both ordinary hits and instant kills consult this predicate.
+		// Take its LDA #1 path only for a party target (cell type 3).
+		if (PC == cpuconstants.PC_COMBAT_IMMUNITY && ReadByteFromMemory(PC) == 0xAD &&
+			ReadWordFromMemory(PC + 3) == 0x0AF0 && ReadWordFromMemory(PC + 11) == 0x01A9 &&
+			ReadByteFromMemory(0x267D) == 0xFF)
+		{
+			const BYTE target = ReadByteFromMemory(cpuconstants.MEM_COMBAT_TARGET);
+			if ((ReadByteFromMemory(0x0AEC + target) & 0x87) == 3)
+				regs.pc += 11;
+		}
+	}
 
 	// Track the pre-load menu from executed control flow. Static loader
 	// strings can remain in RAM after a save starts, so they are not a safe
@@ -378,6 +398,7 @@ static __forceinline void NoxFetchTrap(USHORT PC)
 
 static __forceinline void Fetch(BYTE& iOpcode, ULONG uExecutedCycles)
 {
+	NoxFetchTrap();
 	const USHORT PC = regs.pc;
 
 #if defined(_DEBUG) && defined(DBG_HDD_ENTRYPOINT)
@@ -388,12 +409,12 @@ static __forceinline void Fetch(BYTE& iOpcode, ULONG uExecutedCycles)
 	    ? IORead[(PC>>4) & 0xFF](PC,PC,0,0,uExecutedCycles)	// Fetch opcode from I/O memory, but params are still from mem[]
 		: *(mem+PC);
 
-	NoxFetchTrap(PC);
 	regs.pc++;
 }
 
 static __forceinline void Fetch_alt(BYTE& iOpcode, ULONG uExecutedCycles)
 {
+	NoxFetchTrap();
 	const USHORT PC = regs.pc;
 
 #if defined(_DEBUG) && defined(DBG_HDD_ENTRYPOINT)
@@ -402,7 +423,6 @@ static __forceinline void Fetch_alt(BYTE& iOpcode, ULONG uExecutedCycles)
 
 	iOpcode = _READ_ALT(regs.pc);
 
-	NoxFetchTrap(PC);
 	regs.pc++;
 }
 

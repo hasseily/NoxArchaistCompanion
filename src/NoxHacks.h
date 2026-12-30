@@ -71,9 +71,7 @@ private:
     size_t      m_wrappedBufLen  = 0;
 };
 
-// "Nox hack": peek/poke party stats via cpuconstants offsets. Provides
-// torches / picks / gold / food editors plus an arbitrary-address
-// peek/poke field.
+// Live party controls, character stats and arbitrary memory access.
 class HackPanel
 {
 public:
